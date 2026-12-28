@@ -1,4 +1,4 @@
-//! TikTools' enrichment boundary around the canonical `ttl-live-events` API.
+//! RemakeLive Studio's enrichment boundary around the canonical `ttl-live-events` API.
 //!
 //! `ttl-live-events` owns the normalized TikTok event contracts. This module
 //! adds only values that belong to the application transport: the raw envelope
@@ -51,7 +51,7 @@ pub struct GiftEnrichment {
     pub icon_url: Option<String>,
 }
 
-/// One canonical normalized event plus TikTools-only enrichment.
+/// One canonical normalized event plus RemakeLive Studio enrichment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TikToolsEvent {
     pub base: ttl_live_events::LiveEvent,
