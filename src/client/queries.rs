@@ -9,6 +9,46 @@ use crate::{
 };
 use std::time::Duration;
 
+use ttl_live_discovery::{
+    DiscoveryClient, DiscoveryError, LiveRoom, LiveSearchCursor, LiveSearchPage,
+};
+
+// Protocol v1 has a numeric offset and one process per request. Reconstruct
+// the continuation in the same guest session, keeping TikTok's original
+// search ID private. Bound this to the four pages exposed by the explorer.
+const PAGE_SIZE: usize = 20;
+const EXPLORER_PAGES: usize = 4;
+
+async fn browse(
+    client: &DiscoveryClient,
+    keyword: &str,
+    offset: usize,
+) -> Result<Vec<LiveRoom>, DiscoveryError> {
+    // Preserve single-request behavior for the first page and arbitrary
+    // offsets from external callers. Never walk an unbounded offset.
+    if offset == 0 || !offset.is_multiple_of(PAGE_SIZE) || offset >= PAGE_SIZE * EXPLORER_PAGES {
+        return client.live_channels_page(keyword, offset).await;
+    }
+    continuation(offset / PAGE_SIZE, async |cursor| {
+        client.live_channels_context(keyword, cursor).await
+    })
+    .await
+}
+
+async fn continuation(
+    hops: usize,
+    mut fetch: impl AsyncFnMut(Option<&LiveSearchCursor>) -> Result<LiveSearchPage, DiscoveryError>,
+) -> Result<Vec<LiveRoom>, DiscoveryError> {
+    let mut page = fetch(None).await?;
+    for _ in 0..hops {
+        let Some(next) = page.next else {
+            return Ok(Vec::new());
+        };
+        page = fetch(Some(&next)).await?;
+    }
+    Ok(page.rooms)
+}
+
 impl NativeTikTokClient {
     /// Reuses the SDK's unsigned, browser-free room lookup. Offline is a
     /// normal observation; transport/auth failures remain errors.
@@ -49,7 +89,7 @@ impl NativeTikTokClient {
         let mut client = ttl_live_discovery::DiscoveryClient::new(&preset)
             .map_err(discovery::DiscoveryFailure::from_error)?
             .with_session(session.cookie_string());
-        let mut result = client.live_channels_page(keyword, offset).await;
+        let mut result = browse(&client, keyword, offset).await;
         let session_expired = match &result {
             Err(ttl_live_discovery::DiscoveryError::Refused(text)) => {
                 discovery::is_session_refusal(text)
@@ -65,7 +105,7 @@ impl NativeTikTokClient {
                         client = ttl_live_discovery::DiscoveryClient::new(&preset)
                             .map_err(discovery::DiscoveryFailure::from_error)?
                             .with_session(session.cookie_string());
-                        result = client.live_channels_page(keyword, offset).await;
+                        result = browse(&client, keyword, offset).await;
                     }
                     Err(error) => return Err(session_failure(error)),
                 }
@@ -142,6 +182,56 @@ impl TikTokClient for NativeTikTokClient {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn continuation_uses_server_cursors_even_for_short_pages() {
+        use ttl_live_discovery::interpret_live_search_page;
+        let mut calls = 0;
+        let rooms = super::continuation(2, async |cursor| {
+            calls += 1;
+            let name = format!("creator{calls}");
+            let room = serde_json::json!({"id_str":"7300000000000000001", "status":2, "owner":{"display_id":name}});
+            let body = serde_json::json!({
+                "status_code":0, "data":[{"live_info":{"raw_data": room.to_string()}}],
+                "has_more":1, "cursor":calls*17, "log_pb":{"impr_id":format!("search{calls}")}
+            });
+            if calls == 1 {
+                assert!(cursor.is_none());
+            } else {
+                let previous = cursor.unwrap();
+                assert_eq!(previous.search_id, "search1");
+                assert_eq!(previous.offset, (calls - 1) * 17);
+            }
+            interpret_live_search_page(&body.to_string(), cursor)
+        }).await.unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].unique_id, "creator3");
+    }
+
+    #[tokio::test]
+    async fn terminal_pages_and_limits_stop_before_the_next_hop() {
+        use ttl_live_discovery::{interpret_live_search_page, DiscoveryError};
+        let first = r#"{"data":[],"has_more":1,"cursor":20,"log_pb":{"impr_id":"start"}}"#;
+        let mut calls = 0;
+        let result = super::continuation(3, async |cursor| {
+            calls += 1;
+            let body = if cursor.is_none() {
+                first
+            } else {
+                r#"{"status_code":0,"has_more":0}"#
+            };
+            interpret_live_search_page(body, cursor)
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(result.is_empty());
+        let limited = DiscoveryError::Status { status: 429 };
+        let error =
+            super::continuation(3, async |_| Err(DiscoveryError::Status { status: 429 })).await;
+        assert_eq!(error, Err(limited));
+    }
+
     #[test]
     fn room_info_serializes_to_the_existing_camel_case_discovery_contract() {
         let info = ttl_sign_core::room::RoomInfo {
